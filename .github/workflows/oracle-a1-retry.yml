@@ -1,0 +1,78 @@
+# Retries the Oracle stack "abdullah-dev-server-a1" every 15 minutes
+# until the free A1 server is created, then stops trying on its own.
+# Put this file in your repo at: .github/workflows/oracle-a1-retry.yml
+
+name: oracle-a1-retry
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes (GitHub may delay runs a little)
+  workflow_dispatch:          # lets you also run it by hand from the Actions tab
+
+concurrency:
+  group: oracle-a1            # never run two attempts at the same time
+  cancel-in-progress: false
+
+permissions:
+  issues: write               # used to open an issue (= email to you) on success
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    env:
+      OCI_USER: ${{ secrets.OCI_USER }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+      OCI_KEY: ${{ secrets.OCI_KEY }}
+      STACK_ID: ${{ secrets.STACK_ID }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Install Oracle CLI
+        run: pip install --quiet oci-cli
+
+      - name: Write Oracle config (from secrets)
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_KEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY
+          region=me-dubai-1
+          key_file=~/.oci/key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Stop if a server already exists
+        id: check
+        run: |
+          COUNT=$(oci compute instance list -c "$OCI_TENANCY" --all \
+            --query "data[?\"lifecycle-state\"!='TERMINATED'] | length(@)" \
+            --raw-output 2>/dev/null || echo 0)
+          [ -z "$COUNT" ] && COUNT=0
+          echo "Existing servers: $COUNT"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Try to create the server (stack apply)
+        if: steps.check.outputs.count == '0'
+        id: apply
+        run: |
+          STATE=$(oci resource-manager job create-apply-job \
+            --stack-id "$STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --wait-for-state SUCCEEDED --wait-for-state FAILED \
+            --max-wait-seconds 780 \
+            --query 'data."lifecycle-state"' --raw-output || echo FAILED)
+          echo "Job result: $STATE"
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+
+      - name: Tell me it worked
+        if: steps.apply.outputs.state == 'SUCCEEDED'
+        run: |
+          gh issue create --repo "${{ github.repository }}" \
+            --title "Oracle A1 server created!" \
+            --body "The stack apply succeeded. Open Oracle Cloud > Compute > Instances. This workflow will stop retrying by itself."
