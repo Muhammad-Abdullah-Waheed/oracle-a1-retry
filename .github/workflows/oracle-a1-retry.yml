@@ -6,7 +6,7 @@ name: oracle-a1-retry
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 minutes (GitHub may delay runs a little)
+    - cron: "*/5 * * * *"   # every 15 minutes (GitHub may delay runs a little)
   workflow_dispatch:          # lets you also run it by hand from the Actions tab
 
 concurrency:
