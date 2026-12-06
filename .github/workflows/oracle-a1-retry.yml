@@ -1,31 +1,31 @@
-# Retries the Oracle stack "abdullah-dev-server-a1" every 15 minutes
-# until the free A1 server is created, then stops trying on its own.
-# Put this file in your repo at: .github/workflows/oracle-a1-retry.yml
+# Retries creating a free Oracle A1 server (2 OCPU / 12 GB, Ubuntu 24.04)
+# by calling the Compute API directly. Stops by itself once a server exists.
+# Location: .github/workflows/oracle-a1-retry.yml
 
 name: oracle-a1-retry
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # every 15 minutes (GitHub may delay runs a little)
-  workflow_dispatch:          # lets you also run it by hand from the Actions tab
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: oracle-a1            # never run two attempts at the same time
+  group: oracle-a1
   cancel-in-progress: false
 
 permissions:
-  issues: write               # used to open an issue (= email to you) on success
+  issues: write
 
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 10
     env:
       OCI_USER: ${{ secrets.OCI_USER }}
       OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
       OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
       OCI_KEY: ${{ secrets.OCI_KEY }}
-      STACK_ID: ${{ secrets.STACK_ID }}
+      SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
       GH_TOKEN: ${{ github.token }}
 
     steps:
@@ -57,22 +57,51 @@ jobs:
           echo "Existing servers: $COUNT"
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
 
-      - name: Try to create the server (stack apply)
+      - name: Look up image, subnet and availability domain
         if: steps.check.outputs.count == '0'
-        id: apply
+        id: lookup
         run: |
-          STATE=$(oci resource-manager job create-apply-job \
-            --stack-id "$STACK_ID" \
-            --execution-plan-strategy AUTO_APPROVED \
-            --wait-for-state SUCCEEDED --wait-for-state FAILED \
-            --max-wait-seconds 780 \
-            --query 'data."lifecycle-state"' --raw-output || echo FAILED)
-          echo "Job result: $STATE"
+          AD=$(oci iam availability-domain list -c "$OCI_TENANCY" \
+            --query 'data[0].name' --raw-output)
+          IMAGE_ID=$(oci compute image list -c "$OCI_TENANCY" \
+            --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+            --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC \
+            --limit 1 --query 'data[0].id' --raw-output)
+          SUBNET_ID=$(oci network subnet list -c "$OCI_TENANCY" \
+            --query 'data[?"prohibit-public-ip-on-vnic"==`false`] | [0].id' --raw-output)
+          echo "AD: $AD"
+          echo "Image found: ${IMAGE_ID:+yes}"
+          echo "Public subnet found: ${SUBNET_ID:+yes}"
+          echo "ad=$AD" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+          echo "subnet=$SUBNET_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Try to create the server (Compute API)
+        if: steps.check.outputs.count == '0'
+        id: launch
+        run: |
+          printf '%s\n' "$SSH_PUBLIC_KEY" > /tmp/key.pub
+          if OUT=$(oci compute instance launch --no-retry \
+                -c "$OCI_TENANCY" \
+                --availability-domain "${{ steps.lookup.outputs.ad }}" \
+                --shape "VM.Standard.A1.Flex" \
+                --shape-config '{"ocpus": 2, "memoryInGBs": 12}' \
+                --image-id "${{ steps.lookup.outputs.image }}" \
+                --subnet-id "${{ steps.lookup.outputs.subnet }}" \
+                --assign-public-ip true \
+                --display-name "abdullah-dev-server" \
+                --ssh-authorized-keys-file /tmp/key.pub 2>&1); then
+            STATE=SUCCEEDED
+          else
+            STATE=FAILED
+          fi
+          echo "$OUT" | grep -E '"code"|"message"|"lifecycle-state"' | head -5
+          echo "Result: $STATE"
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
 
       - name: Tell me it worked
-        if: steps.apply.outputs.state == 'SUCCEEDED'
+        if: steps.launch.outputs.state == 'SUCCEEDED'
         run: |
           gh issue create --repo "${{ github.repository }}" \
             --title "Oracle A1 server created!" \
-            --body "The stack apply succeeded. Open Oracle Cloud > Compute > Instances. This workflow will stop retrying by itself."
+            --body "The server abdullah-dev-server is being created with a public IP. Open Oracle Cloud > Compute > Instances. This workflow will stop retrying by itself."
